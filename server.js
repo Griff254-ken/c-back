@@ -2,7 +2,7 @@
    Maricopa Concrete and Allied Company — Unified Support Backend
    Node.js + Express + MongoDB (Mongoose) + native WebSocket
 
-   Target: Render Web Service + MongoDB Atlas (M0 free tier works).
+   Matches admin.html (Support Console) and user.html (customer widget).
 
    ── Admin API (JWT role=admin) ─────────────────────────────────────────────
      POST   /api/admin/login
@@ -32,7 +32,7 @@
      POST   /api/chat/sessions/:id/read
      POST   /api/chat/sessions/:id/close
 
-   ── Legacy aliases (keeps old user.html working for fresh sessions) ────────
+   ── Legacy aliases ────────────────────────────────────────────────────────
      POST   /api/support/start
      POST   /api/support/:id/messages
      GET    /api/support/:id/messages
@@ -142,7 +142,7 @@ if (IS_PROD && (!CONFIG.CORS_ORIGIN || CONFIG.CORS_ORIGIN === '*')) {
   fatal(
     'CORS_ORIGIN must be an explicit origin list in production.',
     'Set it in Render Dashboard → Environment → CORS_ORIGIN.',
-    'Example: https://admin.maricopaconcrete.com,https://maricopaconcrete.com'
+    'Example: https://c-back-uohd.onrender.com'
   );
 }
 
@@ -456,8 +456,6 @@ app.use('/uploads', express.static(CONFIG.UPLOAD_DIR, {
 }));
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 
-/* ── Rate limiters ───────────────────────────────────────────────────────── */
-
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, max: 30,
   standardHeaders: true, legacyHeaders: false,
@@ -473,8 +471,6 @@ const messageLimiter = rateLimit({
   standardHeaders: true, legacyHeaders: false,
   message: { error: 'Slow down a bit.' }
 });
-
-/* ── Upload middleware ───────────────────────────────────────────────────── */
 
 const storage = multer.diskStorage({
   destination(_req, _file, cb) { cb(null, CONFIG.UPLOAD_DIR); },
@@ -734,10 +730,6 @@ app.get('/api/admin/sessions/:id/messages', requireAuth, async (req, res, next) 
   } catch (err) { next(err); }
 });
 
-/**
- * Atomic seq allocation + message insert + lastMessage update.
- * Mutates `session` in-place so callers serializing it see fresh data.
- */
 async function pushMessage(session, data) {
   const updated = await Session.findOneAndUpdate(
     { _id: session._id },
@@ -809,6 +801,8 @@ app.post('/api/admin/sessions/:id/messages', requireAuth, messageLimiter, async 
     const payload = serializeMessage(doc);
     Hub.broadcastAdmin({ type: 'message', sessionId: s._id.toString(), message: payload });
     Hub.broadcastAdmin({ type: 'session', session: serializeSession(s) });
+    // FIX (Patch A): emit 'sent' immediately so the sender's tick flips from clock → check.
+    Hub.broadcastAdmin({ type: 'status', sessionId: s._id.toString(), id: doc.seq, status: 'sent' });
     if (!doc.internal) Hub.broadcastChat(s._id.toString(), { type: 'message', message: payload });
 
     if (!doc.internal) {
@@ -1225,6 +1219,9 @@ wss.on('connection', async (ws) => {
   } else {
     Hub.addChat(ws.sessionId, ws);
     Hub._send(ws, JSON.stringify({ type: 'presence', online: true }));
+    // FIX (Patch B): tell admins the customer came online, and persist it.
+    Session.updateOne({ _id: ws.sessionId }, { $set: { online: true } }).catch(() => {});
+    Hub.broadcastAdmin({ type: 'presence', sessionId: ws.sessionId, online: true });
   }
 
   ws.on('message', (raw) => {
@@ -1242,6 +1239,11 @@ wss.on('connection', async (ws) => {
       }
     } else {
       Hub.removeChat(ws.sessionId, ws);
+      // FIX (Patch C): only mark the customer offline if no other tab is connected.
+      if (!Hub.chatClients.has(ws.sessionId)) {
+        Session.updateOne({ _id: ws.sessionId }, { $set: { online: false } }).catch(() => {});
+        Hub.broadcastAdmin({ type: 'presence', sessionId: ws.sessionId, online: false });
+      }
     }
   });
 
@@ -1333,7 +1335,7 @@ async function bootstrap() {
 }
 
 /* =============================================================================
-   16. GRACEFUL SHUTDOWN (registered once)
+   16. GRACEFUL SHUTDOWN
    ============================================================================= */
 
 let shuttingDown = false;
